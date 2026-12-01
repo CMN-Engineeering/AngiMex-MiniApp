@@ -15,6 +15,8 @@ import { CheckoutSDK, events, EventName } from "zmp-sdk/apis";
 const GET_MAC_URL = "https://cmnes.com:4488/get_mac";
 const CHECKOUT_ORDER_LINK_URL = "https://cmnes.com:4488/checkout_order_link";
 const CONFIRM_CHECKOUT_PAYMENT_URL = "https://cmnes.com:4488/confirm_checkout_payment";
+const ORDER_CONFIRM_URL = "https://cmnes.com:4488/order_confirm";
+const ORDER_CONFIRM_POLL_INTERVAL_MS = 3000;
 function OrderSummary(props: {
   order: Order;
   full?: boolean;
@@ -32,6 +34,40 @@ function OrderSummary(props: {
     props.order.paymentStatus === "waiting" ||
     (props.order.status === "waiting for payment" &&
       props.order.paymentStatus === "pending");
+
+  useEffect(() => {
+    if (props.order.status !== "waiting for payment") return;
+
+    let active = true;
+    let checking = false;
+    const checkPayment = async () => {
+      if (!active || checking) return;
+      checking = true;
+      try {
+        const url = new URL(ORDER_CONFIRM_URL);
+        url.searchParams.set("order_code", String(props.order.id));
+        const response = await fetch(url.toString());
+        const result = await response.json();
+        if (active && result.success) {
+          refreshOrders();
+        }
+      } catch (error) {
+        console.warn("Failed to refresh pending order payment:", error);
+      } finally {
+        checking = false;
+      }
+    };
+
+    void checkPayment();
+    const intervalId = setInterval(
+      checkPayment,
+      ORDER_CONFIRM_POLL_INTERVAL_MS
+    );
+    return () => {
+      active = false;
+      clearInterval(intervalId);
+    };
+  }, [props.order.id, props.order.status, refreshOrders]);
 
   const handlePaymentDone = useCallback(async (data: unknown) => {
     if (!activeCheckoutRef.current || paymentLockRef.current) return;
@@ -81,7 +117,7 @@ function OrderSummary(props: {
       activeCheckoutRef.current = false;
       setCreatingPayment(false);
       refreshOrders();
-      navigate("/orders/cod", { viewTransition: true });
+      navigate("/orders/confirmed", { viewTransition: true });
       toast.success("Thanh toán thành công. Đơn hàng đã được xác nhận!", {
         icon: "🎉",
       });

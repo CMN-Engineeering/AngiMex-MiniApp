@@ -76,8 +76,12 @@ let activeCheckoutPaymentMethod: "qr" | "cod" = "qr";
 let activeCheckoutOrderSnapshot: CheckoutOrderSnapshot | null = null;
 let activeCheckoutOrderLink: Promise<void> | null = null;
 
-// order_not_found just means the transfer hasn't arrived yet, not a real error.
-const SILENT_PAYMENT_ERROR_CODES = new Set(["order_not_found"]);
+// These statuses are expected while a bank payment is still being processed.
+const SILENT_PAYMENT_ERROR_CODES = new Set([
+  "order_not_found",
+  "payment_pending",
+  "payment_status_unavailable",
+]);
 
 const PAYMENT_ERROR_MESSAGES: Record<string, string> = {
   wrong_payment_amount:
@@ -538,7 +542,7 @@ export default function Pay() {
           icon: "🎉",
           duration: 10000,
         });
-        navigate("/orders/cod", { viewTransition: true });
+        navigate("/orders/confirmed", { viewTransition: true });
       }
     },
     [navigate, refreshOrders, refreshProducts, setCart, setNote, setOrderNum]
@@ -631,6 +635,7 @@ export default function Pay() {
 
         savingBankOrderRef.current = true;
         try {
+          let paymentPending = false;
           const linkResponse = await fetchOrderSave(CHECKOUT_ORDER_LINK_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -674,13 +679,17 @@ export default function Pay() {
             );
             const confirmation = await confirmationResponse.json();
             if (!confirmationResponse.ok || !confirmation.success) {
-              throw new Error(
-                confirmation.error_code ?? "checkout_confirmation_failed"
-              );
+              if (confirmation.error_code === "payment_pending") {
+                paymentPending = true;
+              } else {
+                throw new Error(
+                  confirmation.error_code ?? "checkout_confirmation_failed"
+                );
+              }
             }
           }
 
-          if (confirmPayment) {
+          if (confirmPayment && !paymentPending) {
             setCheckingCheckoutPayment(false);
             finalizeSuccessfulOrder("confirmed", completedOrderCode);
             return;

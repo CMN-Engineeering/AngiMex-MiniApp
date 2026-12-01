@@ -59,6 +59,21 @@ This template is built using **Vite 5.x**, which is **not compatible** with Zalo
 
 1. Scan the **QR code** using Zalo to preview your mini program.
 
+### Bank transfer QR and notifications
+
+The payment QR uses `VITE_BANK_ACCOUNT_NUMBER` and `VITE_BANK_CODE` when building
+the mini app. Set them to the receiving account and bank code (for example,
+`ACB`) before deployment. The backend's `/download_qr` endpoint uses the
+`BANK_ACCOUNT_NUMBER` and `BANK_CODE` process environment variables; set those
+to the same values in the server's environment.
+
+Bank transfers are confirmed from `POST /webhooks`. Register that URL with the
+bank-notification provider for the receiving account, and ensure the transfer
+description contains the order code (for example, `TT00000351`) if the provider
+does not populate a `code` field. Changing the QR account alone does not connect
+that account to the notification provider. If no webhook request reaches the
+server, the order remains pending.
+
 ## Usage:
 
 The repository contains sample UI components for building your application. You may [integrate your APIs](#load-data-from-your-server) to load categories, products, and process orders. You may also modify the code to suit your business needs.

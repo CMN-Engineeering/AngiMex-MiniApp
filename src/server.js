@@ -1,10 +1,13 @@
 import fs from 'fs';
 import https from 'https';
+import crypto from 'crypto';
 import express from 'express'; // if you're using Express — adjust if not
 import pg from 'pg'; 
 import CryptoJS from 'crypto-js';
 
 const { Pool } = pg;
+const BANK_ACCOUNT_NUMBER = process.env.BANK_ACCOUNT_NUMBER || '49017137';
+const BANK_CODE = process.env.BANK_CODE || 'ACB';
 const pool = new Pool({
   user: 'admin',
   host: '172.17.0.1',
@@ -314,6 +317,16 @@ function normalizePaymentAmount(value) {
   return Number(digitsOnly);
 }
 
+function getBankOrderCode(payload) {
+  const explicitCode = String(payload.code ?? payload.order_code ?? '').trim();
+  const transferText = `${payload.content ?? ''} ${payload.description ?? ''}`;
+  return (
+    explicitCode.match(/\bTT\d{8}\b/i)?.[0] ??
+    transferText.match(/\bTT\d{8}\b/i)?.[0] ??
+    explicitCode
+  );
+}
+
 function normalizeLocationCoordinates(latitude, longitude) {
   const hasLatitude = latitude !== undefined && latitude !== null && latitude !== '';
   const hasLongitude = longitude !== undefined && longitude !== null && longitude !== '';
@@ -621,13 +634,19 @@ async function confirmBankOrder(orderCode, transferAmount) {
 }
 
 app.post('/webhooks', async (req, res) => {
-  console.log(req.body);
-  const code = String(req.body.code ?? req.body.order_code ?? '').trim();
+  const payload = req.body ?? {};
+  console.log('Received bank webhook:', payload);
+  const code = getBankOrderCode(payload);
   const transferAmount = normalizePaymentAmount(
-    req.body.transferAmount ?? req.body.transfer_amount ?? req.body.amount
+    payload.transferAmount ?? payload.transfer_amount ?? payload.amount
   );
 
   if (!code || transferAmount === null) {
+    console.warn('Bank webhook is missing an order code or valid transfer amount:', {
+      gateway: payload.gateway,
+      code,
+      transferAmount,
+    });
     return res.status(400).json({ success: false, error_code: 'invalid_request' });
   }
 
@@ -652,9 +671,72 @@ app.get('/order_confirm', async (req, res) => {
     return res.json({ success: false, error_code: 'invalid_request' });
   }
 
+  let order;
+  try {
+    const orderResult = await pool.query(
+      `SELECT order_state, payment_method, checkout_order_id, amount
+       FROM orders
+       WHERE order_code = $1`,
+      [String(order_code)]
+    );
+    order = orderResult.rows[0];
+  } catch (error) {
+    console.error('Failed to check order confirmation:', error);
+    return res.status(500).json({ success: false, error_code: 'db_error' });
+  }
+
+  if (order?.order_state === 'confirmed') {
+    return res.json({ success: true });
+  }
+
+  if (
+    order &&
+    order.payment_method === 'BANK' &&
+    order.checkout_order_id &&
+    ['pending_bank', 'waiting for payment'].includes(order.order_state)
+  ) {
+    let zaloStatus;
+    try {
+      zaloStatus = await getZaloOrderStatus(String(order.checkout_order_id));
+    } catch (error) {
+      console.error(`Failed to retrieve Zalo payment status for ${order_code}:`, error);
+      return res.status(502).json({ success: false, error_code: 'payment_status_unavailable' });
+    }
+
+    if (Number(zaloStatus.returnCode) === 0) {
+      return res.json({ success: false, error_code: 'payment_pending' });
+    }
+    if (Number(zaloStatus.returnCode) !== 1) {
+      return res.json({ success: false, error_code: 'payment_not_successful' });
+    }
+    if (
+      !isZaloBankMethod(zaloStatus.method) ||
+      normalizePaymentAmount(zaloStatus.amount) !== normalizePaymentAmount(order.amount)
+    ) {
+      return res.status(409).json({ success: false, error_code: 'payment_details_mismatch' });
+    }
+
+    const confirmation = await confirmBankOrder(
+      String(order_code),
+      normalizePaymentAmount(zaloStatus.amount)
+    );
+    if (confirmation.success) {
+      return res.json({ success: true });
+    }
+    if (
+      confirmation.error_code === 'db_error' ||
+      confirmation.error_code === 'stock_unavailable'
+    ) {
+      return res.status(500).json({ success: false, error_code: confirmation.error_code });
+    }
+  }
+
   const transferAmount = paymentsByCode.get(String(order_code));
   if (transferAmount === undefined) {
-    return res.json({ success: false, error_code: 'order_not_found' });
+    return res.json({
+      success: false,
+      error_code: order ? 'payment_pending' : 'order_not_found',
+    });
   }
 
   const result = await confirmBankOrder(String(order_code), transferAmount);
@@ -875,8 +957,8 @@ app.get('/download_qr', async (req, res) => {
 
   try {
     const qrUrl = new URL('https://vietqr.app/img');
-    qrUrl.searchParams.set('acc', '0766992331');
-    qrUrl.searchParams.set('bank', 'MBBank');
+    qrUrl.searchParams.set('acc', BANK_ACCOUNT_NUMBER);
+    qrUrl.searchParams.set('bank', BANK_CODE);
     qrUrl.searchParams.set('amount', String(amount));
     qrUrl.searchParams.set('des', `Thanh toan don hang ${order_code}`);
     qrUrl.searchParams.set('template', 'compact');
@@ -1051,6 +1133,69 @@ app.post('/update_order_delivery', async (req, res) => {
 const ZALO_PRIVATE_KEY = "02734bfb557f0a93d3b741a45292e16f";
 const ZALO_APP_ID = "969578349712450924"; // Replace with your Mini App ID
 
+function safeEqualHex(value, expected) {
+  if (
+    typeof value !== 'string' ||
+    !/^[a-f0-9]+$/i.test(value) ||
+    value.length !== expected.length
+  ) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(value, 'hex'), Buffer.from(expected, 'hex'));
+}
+
+function isZaloBankMethod(method) {
+  return method === 'BANK' || method === 'BANK_SANDBOX';
+}
+
+async function getZaloOrderStatus(orderId) {
+  const macData = `appId=${ZALO_APP_ID}&orderId=${orderId}&privateKey=${ZALO_PRIVATE_KEY}`;
+  const mac = CryptoJS.HmacSHA256(macData, ZALO_PRIVATE_KEY).toString();
+  const url = new URL('https://payment-mini.zalo.me/api/transaction/get-status');
+  url.search = new URLSearchParams({
+    orderId: String(orderId),
+    appId: ZALO_APP_ID,
+    mac,
+  });
+
+  const response = await fetch(url);
+  const status = await response.json();
+  if (!response.ok) {
+    throw new Error(status.returnMessage || `Zalo returned HTTP ${response.status}`);
+  }
+  return status;
+}
+
+function isValidZaloPaymentCallback(data, mac, overallMac) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return false;
+  }
+
+  const macData = [
+    `appId=${data.appId}`,
+    `amount=${data.amount}`,
+    `description=${data.description}`,
+    `orderId=${data.orderId}`,
+    `message=${data.message}`,
+    `resultCode=${data.resultCode}`,
+    `transId=${data.transId}`,
+  ].join('&');
+  const overallMacData = Object.keys(data)
+    .sort()
+    .map((key) => `${key}=${data[key]}`)
+    .join('&');
+  const expectedMac = CryptoJS.HmacSHA256(macData, ZALO_PRIVATE_KEY).toString();
+  const expectedOverallMac = CryptoJS.HmacSHA256(
+    overallMacData,
+    ZALO_PRIVATE_KEY
+  ).toString();
+
+  return (
+    safeEqualHex(mac, expectedMac) &&
+    safeEqualHex(overallMac, expectedOverallMac)
+  );
+}
+
 async function updateZaloOrderStatus(orderId, method, resultCode = 1) {
   try {
     // Generate MAC for updateOrderStatus
@@ -1129,8 +1274,47 @@ app.post('/confirm_checkout_payment', async (req, res) => {
     return res.status(400).json({ success: false, error_code: 'invalid_request' });
   }
 
-  const client = await pool.connect();
+  let client;
   try {
+    const pendingOrder = await pool.query(
+      `SELECT order_state, payment_method, amount
+       FROM orders
+       WHERE order_code = $1 AND checkout_order_id = $2 AND user_id = $3`,
+      [String(order_code), String(checkout_order_id), String(user_id)]
+    );
+    if (pendingOrder.rowCount === 0) {
+      return res.status(409).json({ success: false, error_code: 'order_not_available' });
+    }
+
+    if (pendingOrder.rows[0].order_state === 'confirmed') {
+      return res.json({ success: true, order_code: String(order_code) });
+    }
+    if (
+      pendingOrder.rows[0].payment_method !== 'BANK' ||
+      !['pending_bank', 'waiting for payment'].includes(pendingOrder.rows[0].order_state)
+    ) {
+      return res.status(409).json({ success: false, error_code: 'order_not_pending' });
+    }
+
+    const zaloStatus = await getZaloOrderStatus(String(checkout_order_id));
+    if (Number(zaloStatus.returnCode) !== 1) {
+      return res.status(409).json({
+        success: false,
+        error_code:
+          Number(zaloStatus.returnCode) === 0
+            ? 'payment_pending'
+            : 'payment_not_successful',
+      });
+    }
+    if (
+      !isZaloBankMethod(zaloStatus.method) ||
+      normalizePaymentAmount(zaloStatus.amount) !==
+        normalizePaymentAmount(pendingOrder.rows[0].amount)
+    ) {
+      return res.status(409).json({ success: false, error_code: 'payment_details_mismatch' });
+    }
+
+    client = await pool.connect();
     await client.query('BEGIN');
     const orderResult = await client.query(
       `SELECT * FROM orders
@@ -1148,7 +1332,10 @@ app.post('/confirm_checkout_payment', async (req, res) => {
       await client.query('COMMIT');
       return res.json({ success: true, order_code: String(order_code) });
     }
-    if (!['pending_bank', 'waiting for payment'].includes(orderInfo.order_state)) {
+    if (
+      orderInfo.payment_method !== 'BANK' ||
+      !['pending_bank', 'waiting for payment'].includes(orderInfo.order_state)
+    ) {
       await client.query('ROLLBACK');
       return res.status(409).json({ success: false, error_code: 'order_not_pending' });
     }
@@ -1187,14 +1374,16 @@ app.post('/confirm_checkout_payment', async (req, res) => {
     );
     res.json({ success: true, order_code: String(order_code) });
   } catch (error) {
-    await client.query('ROLLBACK');
+    if (client) {
+      await client.query('ROLLBACK');
+    }
     console.error('Failed to confirm Checkout payment:', error);
     if (error.code === 'stock_unavailable') {
       return res.status(409).json({ success: false, error_code: 'stock_unavailable' });
     }
     res.status(500).json({ success: false, error_code: 'db_error' });
   } finally {
-    client.release();
+    client?.release();
   }
 });
 app.post('/order_cod', async (req, res) => {
@@ -1467,7 +1656,7 @@ app.post('/cod', async (req, res) => {
     const generatedMac = CryptoJS.HmacSHA256(dataStr, ZALO_PRIVATE_KEY).toString();
 
     // 2. Validate MAC to ensure request is genuinely from Zalo
-    if (appId !== ZALO_APP_ID || method !== 'COD' || generatedMac !== mac) {
+    if (appId !== ZALO_APP_ID || method !== 'COD' || !safeEqualHex(generatedMac, mac)) {
       return res.json({ returnCode: 0, returnMessage: 'Mac validation failed' });
     }
 
@@ -1504,7 +1693,7 @@ app.post('/bank', async (req, res) => {
     const generatedMac = CryptoJS.HmacSHA256(dataStr, ZALO_PRIVATE_KEY).toString();
 
     // 2. Validate MAC
-    if (appId !== ZALO_APP_ID || method !== 'BANK' || generatedMac !== mac) {
+    if (appId !== ZALO_APP_ID || !isZaloBankMethod(method) || !safeEqualHex(generatedMac, mac)) {
       return res.json({ returnCode: 0, returnMessage: 'Mac validation failed' });
     }
 
@@ -1544,6 +1733,63 @@ app.post('/bank', async (req, res) => {
     return res.json({ returnCode: 0, returnMessage: 'Server error' });
   }
 });
+
+app.post('/', async (req, res) => {
+  const { data, mac, overallMac } = req.body || {};
+  if (!isValidZaloPaymentCallback(data, mac, overallMac)) {
+    return res.status(400).json({ returnCode: 0, returnMessage: 'Invalid callback signature' });
+  }
+
+  const orderId = String(data.orderId ?? '');
+  const resultCode = Number(data.resultCode);
+  const callbackAmount = normalizePaymentAmount(data.amount);
+  if (
+    String(data.appId) !== ZALO_APP_ID ||
+    !orderId ||
+    !isZaloBankMethod(data.method) ||
+    ![-1, 1].includes(resultCode) ||
+    callbackAmount === null
+  ) {
+    return res.status(400).json({ returnCode: 0, returnMessage: 'Invalid callback data' });
+  }
+
+  try {
+    const orderResult = await pool.query(
+      `SELECT order_code, order_state, payment_method, amount
+       FROM orders
+       WHERE checkout_order_id = $1`,
+      [orderId]
+    );
+    if (orderResult.rowCount === 0) {
+      return res.status(404).json({ returnCode: 0, returnMessage: 'Order not found' });
+    }
+
+    const order = orderResult.rows[0];
+    if (
+      order.payment_method !== 'BANK' ||
+      normalizePaymentAmount(order.amount) !== callbackAmount
+    ) {
+      return res.status(400).json({ returnCode: 0, returnMessage: 'Payment details mismatch' });
+    }
+
+    if (resultCode === 1 && order.order_state !== 'confirmed') {
+      const confirmation = await confirmBankOrder(order.order_code, callbackAmount);
+      if (!confirmation.success) {
+        console.error(
+          `Zalo payment callback could not confirm ${order.order_code}:`,
+          confirmation.error_code
+        );
+        return res.status(500).json({ returnCode: 0, returnMessage: 'Order confirmation failed' });
+      }
+    }
+
+    return res.json({ returnCode: 1, returnMessage: 'success' });
+  } catch (error) {
+    console.error('Error handling Zalo payment callback:', error);
+    return res.status(500).json({ returnCode: 0, returnMessage: 'Server error' });
+  }
+});
+
 app.get('/get_mac', async (req, res) => {
   const { body } = req.query;
 

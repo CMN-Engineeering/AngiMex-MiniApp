@@ -290,7 +290,7 @@ export const shippingAddressState = atomWithStorage<
 
 const allOrdersState = atomWithRefresh(async (get) => {
   const userId = await getCurrentUserId();
-    const products = await get(productsState);
+    const products = await get(allProductsState);
     const data = await backendRequest<{
       success: boolean;
       orders: Array<Record<string, any>>;
