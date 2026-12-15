@@ -3,7 +3,10 @@ import { loadable } from "jotai/utils";
 import { useMemo } from "react";
 import { cartTotalState, shippingFeeState } from "@/state";
 import { formatPrice } from "@/utils/format";
-import { SHIPPING_DISTANCE_LIMIT_MESSAGE } from "@/utils/shipping";
+import {
+  SHIPPING_DISTANCE_LIMIT_MESSAGE,
+  SHIPPING_FEE_NOT_FOUND_MESSAGE,
+} from "@/utils/shipping";
 import Section from "@/components/section";
 import HorizontalDivider from "@/components/horizontal-divider";
 
@@ -20,6 +23,8 @@ export default function CartSummary() {
   const shippingFeeMessage =
     shippingFeeData?.errorCode === "distance_over_limit"
       ? SHIPPING_DISTANCE_LIMIT_MESSAGE
+      : shippingFeeData?.errorCode === "shipping_fee_not_found"
+      ? SHIPPING_FEE_NOT_FOUND_MESSAGE
       : shippingFeeResult.state === "hasError"
       ? "Không thể tính phí vận chuyển"
       : shippingFeeResult.state === "loading"

@@ -27,7 +27,7 @@ export default function ProductDetailPage() {
             key={product.id}
             src={product.image}
             alt={product.name}
-            className="w-full h-full object-cover rounded-lg"
+            className="w-full h-full object-contain rounded-lg"
             style={{
               viewTransitionName: `product-image-${product.id}`,
             }}

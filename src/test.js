@@ -1,8 +1,18 @@
-const test = '{"Gạo San Sẻ Yêu Thương":1,"Gạo Thượng Hạng":5,"Gạo Tấm Thơm":4}';
+const products = "{'Gạo test':1,'Angimex Gạo Thượng Hạng ':1,'Angimex Gạo Thơm Hương Jasmine':1}";
 
-const data = Object.entries(JSON.parse(test)).map(([name, quantity]) => ({
-    name,
-    quantity
-}));
+const parseProducts = (value) => {
+    if (typeof value !== "string") {
+        return value;
+    }
 
-console.log(data);
+    const json = value.replace(/'/g, '"');
+    return JSON.parse(json);
+};
+
+const parsedProducts = parseProducts(products);
+
+const formatted = Object.entries(parsedProducts)
+    .map(([product, amount]) => `${product.trim()} : ${amount}`)
+    .join("\n");
+
+console.log(formatted);

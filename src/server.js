@@ -9,11 +9,13 @@ const { Pool } = pg;
 const BANK_ACCOUNT_NUMBER = process.env.BANK_ACCOUNT_NUMBER || '49017137';
 const BANK_CODE = process.env.BANK_CODE || 'ACB';
 const pool = new Pool({
-  user: 'admin',
-  host: '172.17.0.1',
-  database: 'orders_db',
-  password: 'secretpassword',
-  port: 5432,
+  user: process.env.DB_USER,
+  host: process.env.DB_HOST || '127.0.0.1',
+  database: process.env.DB_NAME,
+  password: process.env.DB_PASSWORD,
+  port: Number(process.env.DB_PORT || 5432),
+  keepAlive: true,
+  connectionTimeoutMillis: 5000,
 });
 pool.query(`
   CREATE TABLE IF NOT EXISTS orders (
@@ -53,6 +55,12 @@ pool.query(`
       ELSE payment_method
     END
     WHERE payment_method IS NULL;
+
+    CREATE INDEX IF NOT EXISTS orders_user_created_at_idx
+      ON orders (user_id, created_at DESC)
+      WHERE order_state <> 'reserved';
+    CREATE INDEX IF NOT EXISTS orders_state_created_at_idx
+      ON orders (order_state, created_at DESC);
   `);
 }).catch(err => console.error("Error creating or migrating order table:", err));
 pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS note VARCHAR(100);`)
@@ -143,11 +151,12 @@ app.post('/save_cart', async (req, res) => {
     client = await pool.connect();
     await client.query('BEGIN');
     await client.query('DELETE FROM user_cart WHERE user_id = $1', [userId]);
-    for (const item of items) {
+    if (items.length > 0) {
       await client.query(
         `INSERT INTO user_cart (user_id, item_id, amount)
-         VALUES ($1, $2, $3)`,
-        [userId, item.item_id, item.amount]
+         SELECT $1, item.item_id, item.amount
+         FROM jsonb_to_recordset($2::jsonb) AS item(item_id INTEGER, amount INTEGER)`,
+        [userId, JSON.stringify(items)]
       );
     }
     await client.query('COMMIT');
@@ -264,42 +273,44 @@ app.get('/get_shipping_fee', async (req, res) => {
   if (!Number.isFinite(distance) || distance < 0) {
     return res.status(400).json({ success: false, error_code: 'invalid_distance' });
   }
+
+  const stationId = Number(req.query.station_id);
+  const stationAddress = String(req.query.station_address ?? '');
+  const isAnGiangStation =
+    stationId === 3 ||
+    /an giang/i.test(stationAddress);
+
+  if (isAnGiangStation) {
+    if (distance >= 0 && distance <= 8) {
+      return res.json({ success: true, fee: 0 });
+    }
+    else {
+      return res.json({ success: false, error_code: 'distance_over_limit' });
+    }
+  }
+
   if (distance > 20) {
     return res.json({ success: false, error_code: 'distance_over_limit' });
   }
 
-  try {
-    const result = await pool.query(
-      `SELECT price
-       FROM shipping_fee
-       WHERE ($1::numeric > min OR (min = 0 AND $1::numeric = 0))
-         AND $1::numeric <= max
-       ORDER BY min DESC
-       LIMIT 1`,
-      [distance]
-    );
-    if (!result.rows.length) {
-      return res.status(404).json({
-        success: false,
-        error_code: 'shipping_fee_not_found',
-      });
-    }
+  const fee =
+    distance <= 3 ? 0 :
+    distance <= 5 ? 15000 :
+    distance <= 10 ? 20000 :
+    distance <= 15 ? 35000 :
+    45000;
 
-    return res.json({
-      success: true,
-      fee: Number(result.rows[0].price),
-    });
-  } catch (error) {
-    console.error('Error fetching shipping fee:', error);
-    return res.status(500).json({ success: false, error_code: 'db_error' });
-  }
+  return res.json({ success: true, fee });
 });
 
 const paymentsByCode = new Map();
 
-const TELEGRAM_BOT_TOKEN = "8860000011:AAGQVstc7vHo734tIQ35Ipb0Fa1hxGybEbc";
-const TELEGRAM_CHAT_ID = "-5116779293";
-const NODERED_UPDATE_SHEET_URL = 'http://172.17.0.1:1880/update_sheet';
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim();
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID?.trim();
+const NODERED_UPDATE_SHEET_URL =
+  process.env.NODERED_UPDATE_SHEET_URL?.trim();
+let telegramNotificationsDisabled = false;
+let telegramConfigurationWarningLogged = false;
 
 function normalizePaymentAmount(value) {
   if (typeof value === 'number') {
@@ -462,15 +473,23 @@ function escapeHtml(value) {
 
 async function sendTelegramMessage(text) {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    console.warn('Telegram bot not configured, skipping notification');
+    if (!telegramConfigurationWarningLogged) {
+      console.warn('Telegram bot not configured; set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.');
+      telegramConfigurationWarningLogged = true;
+    }
     return;
   }
+  if (telegramNotificationsDisabled) {
+    return;
+  }
+
   try {
     const response = await fetch(
       `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
         body: JSON.stringify({
           chat_id: TELEGRAM_CHAT_ID,
           text,
@@ -478,8 +497,20 @@ async function sendTelegramMessage(text) {
         }),
       }
     );
+
+    if (response.status === 401) {
+      telegramNotificationsDisabled = true;
+      console.error(
+        'Telegram rejected TELEGRAM_BOT_TOKEN (401); notifications disabled. Set a valid bot token and restart the server.'
+      );
+      return;
+    }
+
     if (!response.ok) {
-      console.warn('Failed to send Telegram notification:', await response.text());
+      console.warn(
+        `Failed to send Telegram notification (HTTP ${response.status}):`,
+        await response.text()
+      );
     }
   } catch (error) {
     console.warn('Failed to send Telegram notification:', error);
@@ -1005,7 +1036,10 @@ app.get('/get_orders_by_user_id', async (req, res) => {
 });
 
 // Ensure 'is_hidden' column exists in products table
-pool.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN DEFAULT FALSE;`)
+pool.query(`
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN DEFAULT FALSE;
+  CREATE INDEX IF NOT EXISTS products_product_name_idx ON products (product_name);
+`)
   .catch(err => console.error("Error adding is_hidden column:", err));
 
 // Update existing /get_product_details query to include is_hidden

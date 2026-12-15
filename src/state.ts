@@ -77,6 +77,10 @@ export const loadableUserInfoState = loadable(userInfoState);
 
 export async function getUserPhoneNumber() {
   let phone = "";
+  if (!window.ZJSBridge) {
+    return phone;
+  }
+
   const GET_PHONE_NUM_URL = "https://cmnes.com:4488/get_phone_num"
   try {
     const { authSetting } = await getSetting({});
@@ -410,7 +414,9 @@ export const shippingFeeState = atom(async (get) => {
     return { fee: null, station: null, distanceKm: null, errorCode: null };
   }
   const query = new URLSearchParams({
-    distance: String(Math.ceil(nearest.distanceKm)),
+    distance: String(nearest.distanceKm),
+    station_id: String(nearest.station.id),
+    station_address: nearest.station.address,
   });
   const result = await backendRequest<{
     success: boolean;

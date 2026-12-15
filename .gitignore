@@ -36,3 +36,6 @@ Thumbs.db
 
 # Production build
 www/
+
+# Local Node-RED flow configuration
+/node-red/ggsheet-update.json

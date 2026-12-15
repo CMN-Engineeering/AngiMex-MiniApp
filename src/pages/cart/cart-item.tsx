@@ -64,7 +64,7 @@ export default function CartItem(props: CartItemProps) {
         style={{ x }}
         className="bg-white p-4 flex items-center space-x-4 relative"
       >
-        <img src={props.product.image} className="w-14 h-14 rounded-lg" />
+        <img src={props.product.image} className="w-14 h-14 object-contain rounded-lg" />
         <div className="flex-1 space-y-1">
           <div className="text-sm">{props.product.name}</div>
           <div className="flex flex-col">

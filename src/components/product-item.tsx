@@ -23,7 +23,7 @@ export default function ProductItem(props: ProductItemProps) {
       <div className="relative">
         <img
           src={props.product.image}
-          className="w-full aspect-square object-cover rounded-lg"
+          className="w-full aspect-square object-contain rounded-lg"
           style={{
             viewTransitionName:
               isTransitioning && selected

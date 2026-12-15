@@ -17,13 +17,15 @@ import {
   userInfoState,
 } from "@/state";
 import { formatPrice, formatShippingAddress } from "@/utils/format";
-import { SHIPPING_DISTANCE_LIMIT_MESSAGE } from "@/utils/shipping";
+import {
+  SHIPPING_DISTANCE_LIMIT_MESSAGE,
+  SHIPPING_FEE_NOT_FOUND_MESSAGE,
+} from "@/utils/shipping";
 import { Button, Modal } from "zmp-ui";
 import toast from "react-hot-toast";
 import { useNavigate } from "react-router-dom";
 import { createQrUrl, downloadQr, getCurrentUserId } from "@/utils/backend";
 
-const ZALO_CHECKOUT_SECRET_KEY = ""
 const NEW_ORDER_CODE_URL = "https://cmnes.com:4488/new_order_code";
 const GET_MAC_URL = "https://cmnes.com:4488/get_mac";
 const CHECKOUT_ORDER_LINK_URL = "https://cmnes.com:4488/checkout_order_link";
@@ -54,8 +56,8 @@ function fetchOrderSave(url: string, options: RequestInit) {
 // This runtime-only value is cleared when the app is closed or reloaded.
 let activeOrderCode: string | null = null;
 let activeOrderCodeRequest: Promise<string> | null = null;
-let selectedPaymentMethod: "qr" | "cod" = "qr";
-let selectedPaymentMethodName = "Chuyển khoản ngân hàng";
+let selectedPaymentMethod: "qr" | "cod" = "cod";
+let selectedPaymentMethodName = "Thanh toán khi nhận hàng (COD)";
 type CheckoutOrderSnapshot = {
   order_code: string;
   amount: number;
@@ -177,6 +179,8 @@ export default function Pay() {
   const shippingFeeUnavailableMessage =
     shippingFeeData?.errorCode === "distance_over_limit"
       ? SHIPPING_DISTANCE_LIMIT_MESSAGE
+      : shippingFeeData?.errorCode === "shipping_fee_not_found"
+      ? SHIPPING_FEE_NOT_FOUND_MESSAGE
       : shippingFeeResult.state === "hasError"
       ? "Không thể tính phí vận chuyển. Vui lòng thử lại."
       : shippingFeeResult.state === "loading"
@@ -283,23 +287,17 @@ export default function Pay() {
   const handleSelectPaymentMethod = () => {
     CheckoutSDK.selectPaymentMethod({
       channels: [
-        { method: "BANK" },
         { method: "COD" },
       ],
       success: (data) => {
         const { method, displayName } = data;
-        if (method === "COD") {
-          selectedPaymentMethod = "cod";
-          selectedPaymentMethodName =
-            displayName || "Thanh toán khi nhận hàng (COD)";
-          setPaymentMethod("cod");
-          setPaymentMethodName(selectedPaymentMethodName);
-        } else {
-          selectedPaymentMethod = "qr";
-          selectedPaymentMethodName = displayName || "Chuyển khoản ngân hàng";
-          setPaymentMethod("qr");
-          setPaymentMethodName(selectedPaymentMethodName);
-        }
+        if (method !== "COD") return;
+
+        selectedPaymentMethod = "cod";
+        selectedPaymentMethodName =
+          displayName || "Thanh toán khi nhận hàng (COD)";
+        setPaymentMethod("cod");
+        setPaymentMethodName(selectedPaymentMethodName);
       },
       fail: (err) => {
         console.log("Select payment method cancelled or failed:", err);
